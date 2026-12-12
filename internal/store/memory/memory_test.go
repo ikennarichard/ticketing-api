@@ -1,6 +1,7 @@
 package memory_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -76,6 +77,25 @@ func TestListSeats(t *testing.T) {
 	want := []string{"A1:available", "A2:booked", "B1:available"}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("ListSeats() = %v, want %v", got, want)
+	}
+}
+
+func TestBookCancelledContext(t *testing.T) {
+	s := newStoreWithEvent(t, "A1")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := s.Book(ctx, "e1", "A1", "alice")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Book() error = %v, want %v", err, context.Canceled)
+	}
+
+	seats, err := s.ListSeats(t.Context(), "e1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seats[0].Status != booking.SeatAvailable {
+		t.Errorf("seat status = %s after cancelled Book, want available", seats[0].Status)
 	}
 }
 
