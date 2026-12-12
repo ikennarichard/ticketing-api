@@ -28,7 +28,7 @@ type Store struct {
 	nextID     atomic.Int64
 }
 
-var _ booking.Store = (*Store)(nil)
+var _ booking.Store = (*Store)(nil) // this ensures that Store implements the booking.Store interface at compile time
 
 func New() *Store {
 	return &Store{
@@ -105,6 +105,19 @@ func (s *Store) Book(ctx context.Context, eventID, seatID, userID string) (booki
 		CreatedAt: time.Now(),
 	}
 	s.saveBooking(b)
+	return b, nil
+}
+
+func (s *Store) GetBooking(ctx context.Context, bookingID string) (booking.Booking, error) {
+	if err := ctx.Err(); err != nil {
+		return booking.Booking{}, err
+	}
+	s.bookingsMu.Lock()
+	defer s.bookingsMu.Unlock()
+	b, ok := s.bookings[bookingID]
+	if !ok {
+		return booking.Booking{}, fmt.Errorf("booking %q: %w", bookingID, booking.ErrNotFound)
+	}
 	return b, nil
 }
 

@@ -41,4 +41,5 @@ type Booking struct {
 type Store interface {
 	ListSeats(ctx context.Context, eventID string) ([]Seat, error)
 	Book(ctx context.Context, eventID, seatID, userID string) (Booking, error)
+	GetBooking(ctx context.Context, bookingID string) (Booking, error)
 }
