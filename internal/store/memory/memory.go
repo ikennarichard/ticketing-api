@@ -40,7 +40,7 @@ func New() *Store {
 func (s *Store) AddEvent(event booking.Event, seatIDs ...string) {
 	seats := make(map[string]booking.Seat, len(seatIDs))
 	for _, id := range seatIDs {
-		seats[id] = booking.Seat{ID: id, EventID: event.ID, Status: booking.SeatAvailable}
+		seats[id] = booking.Seat{ID: id, EventID: event.ID, Label: id, Status: booking.SeatAvailable}
 	}
 
 	s.mu.Lock()

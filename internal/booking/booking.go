@@ -27,6 +27,7 @@ type Event struct {
 type Seat struct {
 	ID      string
 	EventID string
+	Label   string
 	Status  SeatStatus
 }
 

@@ -26,6 +26,7 @@ func NewHandler(store booking.Store, log *slog.Logger) http.Handler {
 
 type seatResponse struct {
 	ID     string `json:"seat_id"`
+	Label  string `json:"label"`
 	Status string `json:"status"`
 }
 
@@ -56,7 +57,7 @@ func (s *Server) listSeats(w http.ResponseWriter, r *http.Request) {
 
 	resp := make([]seatResponse, len(seats))
 	for i, seat := range seats {
-		resp[i] = seatResponse{ID: seat.ID, Status: string(seat.Status)}
+		resp[i] = seatResponse{ID: seat.ID, Label: seat.Label, Status: string(seat.Status)}
 	}
 	writeJSON(w, r, http.StatusOK, resp)
 }
