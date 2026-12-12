@@ -10,6 +10,12 @@ import (
 
 type loggerKey struct{}
 
+type outcomeKey struct{}
+
+type outcome struct {
+	errCode string
+}
+
 const requestIDHeader = "X-Request-ID" // a custom header to track requests across services
 
 type statusRecorder struct {
@@ -37,14 +43,17 @@ func withRequestLogging(base *slog.Logger, next http.Handler) http.Handler {
 		w.Header().Set(requestIDHeader, id)
 
 		log := base.With("request_id", id, "method", r.Method, "path", r.URL.Path)
+		out := &outcome{}
 		ctx := context.WithValue(r.Context(), loggerKey{}, log)
+		ctx = context.WithValue(ctx, outcomeKey{}, out)
 
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r.WithContext(ctx))
 
-		log.Info("request",
-			"status", rec.status,
-			"duration_ms", time.Since(start).Milliseconds(),
-		)
+		attrs := []any{"status", rec.status, "duration_ms", time.Since(start).Milliseconds()}
+		if out.errCode != "" {
+			attrs = append(attrs, "code", out.errCode)
+		}
+		log.Info("request", attrs...)
 	})
 }

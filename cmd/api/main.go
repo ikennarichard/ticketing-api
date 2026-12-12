@@ -19,6 +19,8 @@ import (
 	"ticketing-api/internal/background"
 	"ticketing-api/internal/booking"
 	"ticketing-api/internal/httpapi"
+	"ticketing-api/internal/notify"
+	"ticketing-api/internal/store/actor"
 	"ticketing-api/internal/store/cached"
 	"ticketing-api/internal/store/memory"
 	"ticketing-api/internal/store/postgres"
@@ -26,10 +28,11 @@ import (
 )
 
 const (
-	defaultAddr     = ":8080"
-	shutdownTimeout = 10 * time.Second
-	reaperInterval  = 30 * time.Second
-	redisPoolSize   = 20
+	defaultAddr          = ":8080"
+	shutdownTimeout      = 10 * time.Second
+	reaperInterval       = 30 * time.Second
+	confirmationWorkers  = 4
+	defaultRedisPoolSize = 20
 )
 
 func main() {
@@ -58,11 +61,21 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		stores.close()
 		return err
 	}
+	stores = withConfirmations(stores, logger)
 	defer stores.close()
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", addr, err)
+	}
+
+	var serveDebug func(context.Context) error
+	if debugAddr := os.Getenv("DEBUG_ADDR"); debugAddr != "" {
+		serveDebug, err = startDebugServer(debugAddr, logger)
+		if err != nil {
+			ln.Close()
+			return err
+		}
 	}
 
 	srv := newServer(httpapi.NewHandler(stores.booking, stores.idem, logger), logger)
@@ -75,6 +88,9 @@ func run(ctx context.Context, logger *slog.Logger) error {
 	g.Go(func() error {
 		return background.RunEvery(gctx, reaperInterval, logger.With("task", "reaper"), stores.reap)
 	})
+	if serveDebug != nil {
+		g.Go(func() error { return serveDebug(gctx) })
+	}
 	return g.Wait()
 }
 
@@ -111,10 +127,18 @@ func withCache(ctx context.Context, s stores, logger *slog.Logger) (stores, erro
 	if err != nil {
 		return s, fmt.Errorf("parse REDIS_URL: %w", err)
 	}
-	opts.PoolSize = redisPoolSize
+	poolSize, err := envInt("REDIS_POOL_SIZE", defaultRedisPoolSize)
+	if err != nil {
+		return s, err
+	}
+	callTimeout, err := time.ParseDuration(envOr("CACHE_TIMEOUT", cached.DefaultCallTimeout.String()))
+	if err != nil {
+		return s, fmt.Errorf("parse CACHE_TIMEOUT: %w", err)
+	}
+	opts.PoolSize = poolSize
 	opts.DialTimeout = 500 * time.Millisecond
-	opts.ReadTimeout = cached.DefaultCallTimeout
-	opts.WriteTimeout = cached.DefaultCallTimeout
+	opts.ReadTimeout = callTimeout
+	opts.WriteTimeout = callTimeout
 	client := redis.NewClient(opts)
 
 	pingCtx, cancel := context.WithTimeout(ctx, time.Second)
@@ -123,10 +147,12 @@ func withCache(ctx context.Context, s stores, logger *slog.Logger) (stores, erro
 		logger.Warn("redis unreachable at startup; serving from postgres until it recovers", "err", err)
 	}
 
-	logger.Info("seat-map cache enabled", "ttl", cached.DefaultSeatsTTL.String())
+	logger.Info("seat-map cache enabled", "ttl", cached.DefaultSeatsTTL.String(), "pool_size", poolSize, "call_timeout", callTimeout.String())
 	closeInner := s.close
+	cachedStore := cached.New(s.booking, cached.NewRedis(client), logger, cached.WithCallTimeout(callTimeout))
+	publishCacheStats(cachedStore)
 	return stores{
-		booking: cached.New(s.booking, cached.NewRedis(client), logger),
+		booking: cachedStore,
 		idem:    s.idem,
 		close: func() {
 			if err := client.Close(); err != nil {
@@ -140,10 +166,7 @@ func withCache(ctx context.Context, s stores, logger *slog.Logger) (stores, erro
 func openStores(ctx context.Context, logger *slog.Logger) (stores, error) {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
-		logger.Warn("DATABASE_URL not set, using in-memory store")
-		store := memory.New()
-		store.AddEvent(booking.Event{ID: "e1", Name: "Demo Concert"}, "A1", "A2", "A3", "B1", "B2", "B3")
-		return stores{booking: store, idem: memory.NewIdempotency(), close: func() {}}, nil
+		return openMemoryStores(ctx, logger)
 	}
 
 	strategy, err := postgres.ParseStrategy(envOr("BOOKING_STRATEGY", string(postgres.StrategyForUpdate)))
@@ -151,16 +174,16 @@ func openStores(ctx context.Context, logger *slog.Logger) (stores, error) {
 		return stores{}, err
 	}
 
-	pool, err := pgxpool.New(ctx, dbURL)
+	pool, err := newPool(ctx, dbURL)
 	if err != nil {
-		return stores{}, fmt.Errorf("create pool: %w", err)
+		return stores{}, err
 	}
 	if err := prepareDatabase(ctx, pool); err != nil {
 		pool.Close()
 		return stores{}, err
 	}
 
-	logger.Info("using postgres store", "strategy", strategy)
+	logger.Info("using postgres store", "strategy", strategy, "max_conns", pool.Config().MaxConns)
 	return stores{
 		booking: postgres.New(pool, strategy),
 		idem:    postgres.NewIdempotency(pool),
@@ -229,4 +252,38 @@ type redisLogger struct {
 
 func (l redisLogger) Printf(ctx context.Context, format string, v ...any) {
 	l.log.DebugContext(ctx, fmt.Sprintf(format, v...))
+}
+
+func openMemoryStores(ctx context.Context, logger *slog.Logger) (stores, error) {
+	demo := booking.Event{ID: "e1", Name: "Demo Concert"}
+	seats := []string{"A1", "A2", "A3", "B1", "B2", "B3"}
+	idem := memory.NewIdempotency()
+
+	switch kind := envOr("MEMORY_STORE", "mutex"); kind {
+	case "mutex":
+		logger.Warn("DATABASE_URL not set, using in-memory store", "kind", kind)
+		store := memory.New()
+		store.AddEvent(demo, seats...)
+		return stores{booking: store, idem: idem, close: func() {}}, nil
+	case "actor":
+		logger.Warn("DATABASE_URL not set, using in-memory store", "kind", kind)
+		actorCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+		store := actor.New(actorCtx, actor.EventSeats{Event: demo, SeatIDs: seats})
+		return stores{booking: store, idem: idem, close: stop}, nil
+	default:
+		return stores{}, fmt.Errorf("MEMORY_STORE must be mutex or actor, got %q", kind)
+	}
+}
+
+func withConfirmations(s stores, logger *slog.Logger) stores {
+	mailer := notify.NewMailer(confirmationWorkers, notify.LogSender(logger), logger)
+	closeInner := s.close
+	return stores{
+		booking: notify.WithConfirmations(s.booking, mailer, logger),
+		idem:    s.idem,
+		close: func() {
+			mailer.Close()
+			closeInner()
+		},
+	}
 }

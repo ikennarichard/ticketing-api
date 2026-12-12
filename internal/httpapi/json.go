@@ -55,12 +55,11 @@ type errorDetail struct {
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	status, code, msg := classify(err)
-	log := loggerFrom(r.Context())
-	switch {
-	case status >= 500:
-		log.Error("request failed", "err", err)
-	default:
-		log.Info("request rejected", "status", status, "code", code, "err", err)
+	if out, ok := r.Context().Value(outcomeKey{}).(*outcome); ok {
+		out.errCode = code
+	}
+	if status >= http.StatusInternalServerError {
+		loggerFrom(r.Context()).Error("request failed", "err", err)
 	}
 	writeJSON(w, r, status, errorBody{Error: errorDetail{Code: code, Message: msg}})
 }
