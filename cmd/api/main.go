@@ -13,11 +13,13 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 	"golang.org/x/sync/errgroup"
 
 	"ticketing-api/internal/background"
 	"ticketing-api/internal/booking"
 	"ticketing-api/internal/httpapi"
+	"ticketing-api/internal/store/cached"
 	"ticketing-api/internal/store/memory"
 	"ticketing-api/internal/store/postgres"
 	"ticketing-api/migrations"
@@ -27,6 +29,7 @@ const (
 	defaultAddr     = ":8080"
 	shutdownTimeout = 10 * time.Second
 	reaperInterval  = 30 * time.Second
+	redisPoolSize   = 20
 )
 
 func main() {
@@ -48,6 +51,11 @@ func run(ctx context.Context, logger *slog.Logger) error {
 
 	stores, err := openStores(ctx, logger)
 	if err != nil {
+		return err
+	}
+	stores, err = withCache(ctx, stores, logger)
+	if err != nil {
+		stores.close()
 		return err
 	}
 	defer stores.close()
@@ -77,7 +85,7 @@ type stores struct {
 }
 
 func (s stores) reap(ctx context.Context) error {
-	holds, err := s.booking.ReleaseExpiredHolds(ctx)
+	events, err := s.booking.ReleaseExpiredHolds(ctx)
 	if err != nil {
 		return err
 	}
@@ -85,10 +93,48 @@ func (s stores) reap(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if holds > 0 || keys > 0 {
-		slog.Default().InfoContext(ctx, "reaper ran", "holds_released", holds, "idempotency_keys_deleted", keys)
+	if len(events) > 0 || keys > 0 {
+		slog.Default().InfoContext(ctx, "reaper ran", "events_with_released_holds", len(events), "idempotency_keys_deleted", keys)
 	}
 	return nil
+}
+
+func withCache(ctx context.Context, s stores, logger *slog.Logger) (stores, error) {
+	redisURL := os.Getenv("REDIS_URL")
+	if redisURL == "" {
+		logger.Info("REDIS_URL not set, seat-map cache disabled")
+		return s, nil
+	}
+
+	redis.SetLogger(redisLogger{logger.With("component", "go-redis")})
+	opts, err := redis.ParseURL(redisURL)
+	if err != nil {
+		return s, fmt.Errorf("parse REDIS_URL: %w", err)
+	}
+	opts.PoolSize = redisPoolSize
+	opts.DialTimeout = 500 * time.Millisecond
+	opts.ReadTimeout = cached.DefaultCallTimeout
+	opts.WriteTimeout = cached.DefaultCallTimeout
+	client := redis.NewClient(opts)
+
+	pingCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := client.Ping(pingCtx).Err(); err != nil {
+		logger.Warn("redis unreachable at startup; serving from postgres until it recovers", "err", err)
+	}
+
+	logger.Info("seat-map cache enabled", "ttl", cached.DefaultSeatsTTL.String())
+	closeInner := s.close
+	return stores{
+		booking: cached.New(s.booking, cached.NewRedis(client), logger),
+		idem:    s.idem,
+		close: func() {
+			if err := client.Close(); err != nil {
+				logger.Warn("close redis", "err", err)
+			}
+			closeInner()
+		},
+	}, nil
 }
 
 func openStores(ctx context.Context, logger *slog.Logger) (stores, error) {
@@ -175,4 +221,12 @@ func serve(ctx context.Context, srv *http.Server, ln net.Listener, logger *slog.
 		return fmt.Errorf("serve: %w", err)
 	}
 	return nil
+}
+
+type redisLogger struct {
+	log *slog.Logger
+}
+
+func (l redisLogger) Printf(ctx context.Context, format string, v ...any) {
+	l.log.DebugContext(ctx, fmt.Sprintf(format, v...))
 }

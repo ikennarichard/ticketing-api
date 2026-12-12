@@ -91,29 +91,31 @@ func (s *Store) Confirm(ctx context.Context, holdID, userID string) (booking.Boo
 	return b, nil
 }
 
-func (s *Store) Release(ctx context.Context, holdID, userID string) error {
+func (s *Store) Release(ctx context.Context, holdID, userID string) (booking.Hold, error) {
 	hID, err := parseID("hold", holdID)
 	if err != nil {
-		return err
+		return booking.Hold{}, err
 	}
 
-	tag, err := s.pool.Exec(ctx, `
+	h := booking.Hold{ID: holdID, UserID: userID}
+	err = s.pool.QueryRow(ctx, `
 		UPDATE seats SET status = 'available', version = version + 1
-		WHERE hold_id = $1 AND held_by = $2 AND status = 'held'`,
+		WHERE hold_id = $1 AND held_by = $2 AND status = 'held'
+		RETURNING event_id::text, id::text, held_until`,
 		hID, userID,
-	)
-	if err != nil {
-		return fmt.Errorf("release hold: %w", err)
-	}
-	if tag.RowsAffected() == 1 {
-		return nil
+	).Scan(&h.EventID, &h.SeatID, &h.ExpiresAt)
+	switch {
+	case err == nil:
+		return h, nil
+	case !errors.Is(err, pgx.ErrNoRows):
+		return booking.Hold{}, fmt.Errorf("release hold: %w", err)
 	}
 
 	err = whyHoldUnusable(ctx, s.pool, holdID, userID)
 	if errors.Is(err, booking.ErrHoldExpired) {
-		return nil
+		return booking.Hold{}, nil
 	}
-	return err
+	return booking.Hold{}, err
 }
 
 type querier interface {
@@ -142,12 +144,20 @@ func whyHoldUnusable(ctx context.Context, q querier, holdID, userID string) erro
 	}
 }
 
-func (s *Store) ReleaseExpiredHolds(ctx context.Context) (int64, error) {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE seats SET status = 'available', version = version + 1
-		WHERE status = 'held' AND held_until < now()`)
+func (s *Store) ReleaseExpiredHolds(ctx context.Context) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `
+		WITH released AS (
+			UPDATE seats SET status = 'available', version = version + 1
+			WHERE status = 'held' AND held_until < now()
+			RETURNING event_id
+		)
+		SELECT DISTINCT event_id::text FROM released`)
 	if err != nil {
-		return 0, fmt.Errorf("release expired holds: %w", err)
+		return nil, fmt.Errorf("release expired holds: %w", err)
 	}
-	return tag.RowsAffected(), nil
+	eventIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("release expired holds: %w", err)
+	}
+	return eventIDs, nil
 }

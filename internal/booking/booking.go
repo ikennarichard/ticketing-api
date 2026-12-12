@@ -65,8 +65,8 @@ type Store interface {
 
 	Hold(ctx context.Context, eventID, seatID, userID string, ttl time.Duration) (Hold, error)
 	Confirm(ctx context.Context, holdID, userID string) (Booking, error)
-	Release(ctx context.Context, holdID, userID string) error
-	ReleaseExpiredHolds(ctx context.Context) (int64, error)
+	Release(ctx context.Context, holdID, userID string) (Hold, error)
+	ReleaseExpiredHolds(ctx context.Context) (eventIDs []string, err error)
 }
 
 type StoredResponse struct {

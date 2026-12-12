@@ -3,6 +3,7 @@ package storetest
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -110,7 +111,7 @@ func testHoldErrors(t *testing.T, setup Setup) {
 	_, err := s.Confirm(t.Context(), h.ID, "bob")
 	wantErr(t, "Confirm by another user", err, booking.ErrNotYourHold)
 
-	err = s.Release(t.Context(), h.ID, "bob")
+	_, err = s.Release(t.Context(), h.ID, "bob")
 	wantErr(t, "Release by another user", err, booking.ErrNotYourHold)
 
 	_, err = s.Confirm(t.Context(), unknownHoldID, "alice")
@@ -140,16 +141,20 @@ func testRelease(t *testing.T, setup Setup) {
 	s, eventID, seats := setup(t, "A1")
 	h := mustHold(t, s, eventID, seats["A1"], "alice", time.Minute)
 
-	if err := s.Release(t.Context(), h.ID, "alice"); err != nil {
+	released, err := s.Release(t.Context(), h.ID, "alice")
+	if err != nil {
 		t.Fatalf("Release() error = %v", err)
+	}
+	if released.EventID != eventID || released.SeatID != seats["A1"] {
+		t.Errorf("Release() = %+v, want hold on %s in %s", released, seats["A1"], eventID)
 	}
 	if got := seatStatus(t, s, eventID, seats["A1"]); got != booking.SeatAvailable {
 		t.Errorf("status after release = %s, want available", got)
 	}
-	if err := s.Release(t.Context(), h.ID, "alice"); err != nil {
-		t.Errorf("second Release() error = %v, want nil (release is idempotent)", err)
+	if again, err := s.Release(t.Context(), h.ID, "alice"); err != nil || again.EventID != "" {
+		t.Errorf("second Release() = %+v, %v; want a no-op (release is idempotent)", again, err)
 	}
-	_, err := s.Confirm(t.Context(), h.ID, "alice")
+	_, err = s.Confirm(t.Context(), h.ID, "alice")
 	wantErr(t, "Confirm released hold", err, booking.ErrHoldExpired)
 }
 
@@ -159,12 +164,12 @@ func testReaper(t *testing.T, setup Setup) {
 	mustHold(t, s, eventID, seats["A2"], "alice", time.Minute)
 	time.Sleep(pastShortTTL)
 
-	n, err := s.ReleaseExpiredHolds(t.Context())
+	changed, err := s.ReleaseExpiredHolds(t.Context())
 	if err != nil {
 		t.Fatalf("ReleaseExpiredHolds() error = %v", err)
 	}
-	if n < 1 {
-		t.Errorf("ReleaseExpiredHolds() = %d, want at least 1", n)
+	if !slices.Contains(changed, eventID) {
+		t.Errorf("ReleaseExpiredHolds() = %v, want it to include %s", changed, eventID)
 	}
 	if got := seatStatus(t, s, eventID, seats["A2"]); got != booking.SeatHeld {
 		t.Errorf("unexpired hold status = %s, want held", got)

@@ -76,7 +76,7 @@ func (s *Server) releaseHold(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, err)
 		return
 	}
-	if err := s.store.Release(r.Context(), r.PathValue("id"), userID); err != nil {
+	if _, err := s.store.Release(r.Context(), r.PathValue("id"), userID); err != nil {
 		writeError(w, r, err)
 		return
 	}

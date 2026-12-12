@@ -190,13 +190,13 @@ func (s *Store) Confirm(ctx context.Context, holdID, userID string) (booking.Boo
 	return s.recordBooking(ev.event.ID, seat.id, userID), nil
 }
 
-func (s *Store) Release(ctx context.Context, holdID, userID string) error {
+func (s *Store) Release(ctx context.Context, holdID, userID string) (booking.Hold, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return booking.Hold{}, err
 	}
-	_, seat, unlock, err := s.lockHeldSeat(holdID)
+	ev, seat, unlock, err := s.lockHeldSeat(holdID)
 	if err != nil {
-		return err
+		return booking.Hold{}, err
 	}
 	defer unlock()
 
@@ -204,11 +204,17 @@ func (s *Store) Release(ctx context.Context, holdID, userID string) error {
 	switch {
 	case err == nil:
 		seat.status = booking.SeatAvailable
-		return nil
+		return booking.Hold{
+			ID:        holdID,
+			EventID:   ev.event.ID,
+			SeatID:    seat.id,
+			UserID:    userID,
+			ExpiresAt: seat.heldUntil,
+		}, nil
 	case errors.Is(err, booking.ErrHoldExpired):
-		return nil
+		return booking.Hold{}, nil
 	default:
-		return err
+		return booking.Hold{}, err
 	}
 }
 
@@ -245,19 +251,21 @@ func (s *Store) lockHeldSeat(holdID string) (*eventState, *seatState, func(), er
 	return ev, seat, ev.mu.Unlock, nil
 }
 
-func (s *Store) ReleaseExpiredHolds(ctx context.Context) (int64, error) {
+func (s *Store) ReleaseExpiredHolds(ctx context.Context) ([]string, error) {
 	s.mu.RLock()
 	events := slices.Collect(maps.Values(s.events))
 	s.mu.RUnlock()
 
-	var released int64
+	var changed []string
 	for _, ev := range events {
 		if err := ctx.Err(); err != nil {
-			return released, err
+			return changed, err
 		}
-		released += releaseExpired(ev, time.Now())
+		if releaseExpired(ev, time.Now()) > 0 {
+			changed = append(changed, ev.event.ID)
+		}
 	}
-	return released, nil
+	return changed, nil
 }
 
 func releaseExpired(ev *eventState, now time.Time) int64 {
