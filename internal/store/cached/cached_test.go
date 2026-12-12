@@ -398,3 +398,63 @@ func TestStaleSetAfterDeleteIsBoundedByTTL(t *testing.T) {
 		}
 	})
 }
+
+type countingHandler struct {
+	slog.Handler
+	warnings   atomic.Int64
+	suppressed atomic.Int64
+}
+
+func (h *countingHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *countingHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Level == slog.LevelWarn {
+		h.warnings.Add(1)
+		r.Attrs(func(a slog.Attr) bool {
+			if a.Key == "suppressed_since_last_warning" {
+				h.suppressed.Store(a.Value.Int64())
+			}
+			return true
+		})
+	}
+	return nil
+}
+
+func TestCacheWarningsAreRateLimited(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mem := memory.New()
+		mem.AddEvent(booking.Event{ID: "e1"}, "A1")
+		fc := newFakeCache()
+		fc.failing.Store(true)
+		h := &countingHandler{}
+		s := cached.New(mem, fc, slog.New(h))
+
+		var wg sync.WaitGroup
+		for range 500 {
+			wg.Go(func() {
+				if _, err := s.ListSeats(t.Context(), "e1"); err != nil {
+					t.Errorf("ListSeats: %v", err)
+				}
+			})
+		}
+		wg.Wait()
+
+		if got := h.warnings.Load(); got != 1 {
+			t.Errorf("warnings for a burst of failures = %d, want 1", got)
+		}
+		if errs := s.Stats().Errors; errs < 500 {
+			t.Errorf("errors counted = %d, want every failure counted (>= 500)", errs)
+		}
+
+		time.Sleep(time.Second)
+		if _, err := s.ListSeats(t.Context(), "e1"); err != nil {
+			t.Fatal(err)
+		}
+		if got := h.warnings.Load(); got != 2 {
+			t.Errorf("warnings after one second = %d, want 2", got)
+		}
+		if got := h.suppressed.Load(); got < 499 {
+			t.Errorf("second warning reports %d suppressed, want the burst counted", got)
+		}
+	})
+}

@@ -20,6 +20,7 @@ const (
 	DefaultCallTimeout = 50 * time.Millisecond
 	loadTimeout        = 5 * time.Second
 	ttlJitterFraction  = 0.2
+	warnInterval       = time.Second
 )
 
 type Stats struct {
@@ -39,18 +40,31 @@ type Store struct {
 	loads singleflight.Group
 
 	hits, misses, errs, dbLoads atomic.Int64
+
+	lastWarn        atomic.Int64
+	suppressedWarns atomic.Int64
 }
 
 var _ booking.Store = (*Store)(nil)
 
-func New(inner booking.Store, cache Cache, log *slog.Logger) *Store {
-	return &Store{
+type Option func(*Store)
+
+func WithCallTimeout(d time.Duration) Option {
+	return func(s *Store) { s.callTimeout = d }
+}
+
+func New(inner booking.Store, cache Cache, log *slog.Logger, opts ...Option) *Store {
+	s := &Store{
 		inner:       inner,
 		cache:       cache,
 		log:         log,
 		seatsTTL:    DefaultSeatsTTL,
 		callTimeout: DefaultCallTimeout,
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 func (s *Store) Stats() Stats {
@@ -170,7 +184,16 @@ func (s *Store) invalidate(ctx context.Context, eventIDs ...string) {
 
 func (s *Store) cacheFailed(ctx context.Context, op, key string, err error) {
 	s.errs.Add(1)
-	s.log.WarnContext(ctx, "cache operation failed, falling back", "op", op, "key", key, "err", err)
+
+	now := time.Now().UnixNano()
+	last := s.lastWarn.Load()
+	if now-last < int64(warnInterval) || !s.lastWarn.CompareAndSwap(last, now) {
+		s.suppressedWarns.Add(1)
+		return
+	}
+	s.log.WarnContext(ctx, "cache operation failed, falling back",
+		"op", op, "key", key, "err", err,
+		"suppressed_since_last_warning", s.suppressedWarns.Swap(0))
 }
 
 func jitter(ttl time.Duration) time.Duration {
