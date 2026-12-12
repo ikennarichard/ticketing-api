@@ -6,46 +6,70 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"ticketing-api/internal/booking"
 )
 
+type eventState struct {
+	mu    sync.RWMutex
+	event booking.Event
+	seats map[string]booking.Seat
+}
+
 type Store struct {
-	events   map[string]booking.Event
-	seats    map[string]map[string]booking.Seat
-	bookings map[string]booking.Booking
-	nextID   int //can make this an atomic int if we want to support concurrent access in the future
+	mu     sync.RWMutex
+	events map[string]*eventState
+
+	bookingsMu sync.Mutex
+	bookings   map[string]booking.Booking
+	nextID     atomic.Int64
 }
 
 var _ booking.Store = (*Store)(nil)
 
 func New() *Store {
 	return &Store{
-		events:   make(map[string]booking.Event),
-		seats:    make(map[string]map[string]booking.Seat),
+		events:   make(map[string]*eventState),
 		bookings: make(map[string]booking.Booking),
 	}
 }
 
 func (s *Store) AddEvent(event booking.Event, seatIDs ...string) {
-	s.events[event.ID] = event
 	seats := make(map[string]booking.Seat, len(seatIDs))
 	for _, id := range seatIDs {
 		seats[id] = booking.Seat{ID: id, EventID: event.ID, Status: booking.SeatAvailable}
 	}
-	s.seats[event.ID] = seats
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events[event.ID] = &eventState{event: event, seats: seats}
+}
+
+func (s *Store) event(eventID string) (*eventState, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ev, ok := s.events[eventID]
+	if !ok {
+		return nil, fmt.Errorf("event %q: %w", eventID, booking.ErrNotFound)
+	}
+	return ev, nil
 }
 
 func (s *Store) ListSeats(ctx context.Context, eventID string) ([]booking.Seat, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	seats, ok := s.seats[eventID]
-	if !ok {
-		return nil, fmt.Errorf("event %q: %w", eventID, booking.ErrNotFound)
+	ev, err := s.event(eventID)
+	if err != nil {
+		return nil, err
 	}
-	return slices.SortedFunc(maps.Values(seats), func(a, b booking.Seat) int {
+
+	ev.mu.RLock()
+	defer ev.mu.RUnlock()
+	return slices.SortedFunc(maps.Values(ev.seats), func(a, b booking.Seat) int {
 		return strings.Compare(a.ID, b.ID)
 	}), nil
 }
@@ -54,30 +78,38 @@ func (s *Store) Book(ctx context.Context, eventID, seatID, userID string) (booki
 	if err := ctx.Err(); err != nil {
 		return booking.Booking{}, err
 	}
-	seats, ok := s.seats[eventID]
-	if !ok {
-		return booking.Booking{}, fmt.Errorf("event %q: %w", eventID, booking.ErrNotFound)
+	ev, err := s.event(eventID)
+	if err != nil {
+		return booking.Booking{}, err
 	}
-	seat, ok := seats[seatID]
+
+	ev.mu.Lock()
+	defer ev.mu.Unlock()
+
+	seat, ok := ev.seats[seatID]
 	if !ok {
 		return booking.Booking{}, fmt.Errorf("seat %q: %w", seatID, booking.ErrNotFound)
 	}
-
 	if seat.Status != booking.SeatAvailable {
 		return booking.Booking{}, fmt.Errorf("seat %q: %w", seatID, booking.ErrSeatTaken)
 	}
 
 	seat.Status = booking.SeatBooked
-	seats[seatID] = seat
+	ev.seats[seatID] = seat
 
-	s.nextID++
 	b := booking.Booking{
-		ID:        fmt.Sprintf("b-%d", s.nextID),
+		ID:        fmt.Sprintf("b-%d", s.nextID.Add(1)),
 		EventID:   eventID,
 		SeatID:    seatID,
 		UserID:    userID,
 		CreatedAt: time.Now(),
 	}
-	s.bookings[b.ID] = b
+	s.saveBooking(b)
 	return b, nil
+}
+
+func (s *Store) saveBooking(b booking.Booking) {
+	s.bookingsMu.Lock()
+	defer s.bookingsMu.Unlock()
+	s.bookings[b.ID] = b
 }
