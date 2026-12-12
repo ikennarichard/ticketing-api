@@ -34,6 +34,12 @@ func ParseStrategy(s string) (Strategy, error) {
 
 const uniqueViolation = "23505"
 
+const (
+	seatIsFree      = `(status = 'available' OR (status = 'held' AND held_until < now()))`
+	effectiveStatus = `CASE WHEN status = 'held' AND held_until < now() THEN 'available' ELSE status END`
+	markBooked      = `UPDATE seats SET status = 'booked', hold_id = NULL, held_by = NULL, version = version + 1 WHERE id = $1`
+)
+
 type Store struct {
 	pool     *pgxpool.Pool
 	strategy Strategy
@@ -88,7 +94,7 @@ func (s *Store) ListSeats(ctx context.Context, eventID string) ([]booking.Seat, 
 	}
 
 	rows, err := s.pool.Query(ctx,
-		`SELECT id::text, event_id::text, label, status FROM seats WHERE event_id = $1 ORDER BY label`, evID)
+		`SELECT id::text, event_id::text, label, `+effectiveStatus+` FROM seats WHERE event_id = $1 ORDER BY label`, evID)
 	if err != nil {
 		return nil, fmt.Errorf("list seats: %w", err)
 	}
@@ -153,10 +159,12 @@ func (s *Store) bookByUniqueConstraint(ctx context.Context, req bookRequest) (bo
 			return fmt.Errorf("insert booking: %w", err)
 		}
 
-		if _, err := tx.Exec(ctx,
-			`UPDATE seats SET status = 'booked', version = version + 1 WHERE id = $1`, req.seatUUID,
-		); err != nil {
+		tag, err := tx.Exec(ctx, markBooked+` AND `+seatIsFree, req.seatUUID)
+		if err != nil {
 			return fmt.Errorf("mark seat booked: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return req.taken()
 		}
 		return nil
 	})
@@ -169,23 +177,21 @@ func (s *Store) bookByUniqueConstraint(ctx context.Context, req bookRequest) (bo
 func (s *Store) bookByForUpdate(ctx context.Context, req bookRequest) (booking.Booking, error) {
 	var b booking.Booking
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		var status booking.SeatStatus
+		var free bool
 		err := tx.QueryRow(ctx,
-			`SELECT status FROM seats WHERE id = $1 AND event_id = $2 FOR UPDATE`,
+			`SELECT `+seatIsFree+` FROM seats WHERE id = $1 AND event_id = $2 FOR UPDATE`,
 			req.seatUUID, req.evUUID,
-		).Scan(&status)
+		).Scan(&free)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			return req.notFound()
 		case err != nil:
 			return fmt.Errorf("lock seat: %w", err)
-		case status != booking.SeatAvailable:
+		case !free:
 			return req.taken()
 		}
 
-		if _, err := tx.Exec(ctx,
-			`UPDATE seats SET status = 'booked', version = version + 1 WHERE id = $1`, req.seatUUID,
-		); err != nil {
+		if _, err := tx.Exec(ctx, markBooked, req.seatUUID); err != nil {
 			return fmt.Errorf("mark seat booked: %w", err)
 		}
 		b, err = insertBooking(ctx, tx, req)
@@ -199,26 +205,26 @@ func (s *Store) bookByForUpdate(ctx context.Context, req bookRequest) (booking.B
 
 func (s *Store) bookByOptimistic(ctx context.Context, req bookRequest) (booking.Booking, error) {
 	var (
-		status  booking.SeatStatus
+		free    bool
 		version int
 	)
 	err := s.pool.QueryRow(ctx,
-		`SELECT status, version FROM seats WHERE id = $1 AND event_id = $2`,
+		`SELECT `+seatIsFree+`, version FROM seats WHERE id = $1 AND event_id = $2`,
 		req.seatUUID, req.evUUID,
-	).Scan(&status, &version)
+	).Scan(&free, &version)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return booking.Booking{}, req.notFound()
 	case err != nil:
 		return booking.Booking{}, fmt.Errorf("read seat: %w", err)
-	case status != booking.SeatAvailable:
+	case !free:
 		return booking.Booking{}, req.taken()
 	}
 
 	var b booking.Booking
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx,
-			`UPDATE seats SET status = 'booked', version = version + 1 WHERE id = $1 AND version = $2`,
+			markBooked+` AND version = $2`,
 			req.seatUUID, version,
 		)
 		if err != nil {

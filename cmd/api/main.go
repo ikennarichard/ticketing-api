@@ -13,16 +13,20 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/errgroup"
 
+	"ticketing-api/internal/background"
 	"ticketing-api/internal/booking"
 	"ticketing-api/internal/httpapi"
 	"ticketing-api/internal/store/memory"
 	"ticketing-api/internal/store/postgres"
+	"ticketing-api/migrations"
 )
 
 const (
 	defaultAddr     = ":8080"
 	shutdownTimeout = 10 * time.Second
+	reaperInterval  = 30 * time.Second
 )
 
 func main() {
@@ -42,49 +46,92 @@ func main() {
 func run(ctx context.Context, logger *slog.Logger) error {
 	addr := envOr("ADDR", defaultAddr)
 
-	store, closeStore, err := openStore(ctx, logger)
+	stores, err := openStores(ctx, logger)
 	if err != nil {
 		return err
 	}
-	defer closeStore()
+	defer stores.close()
 
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", addr, err)
 	}
 
-	srv := newServer(httpapi.NewHandler(store, logger), logger)
+	srv := newServer(httpapi.NewHandler(stores.booking, stores.idem, logger), logger)
 	logger.Info("starting api", "addr", ln.Addr().String())
-	return serve(ctx, srv, ln, logger)
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		return serve(gctx, srv, ln, logger)
+	})
+	g.Go(func() error {
+		return background.RunEvery(gctx, reaperInterval, logger.With("task", "reaper"), stores.reap)
+	})
+	return g.Wait()
 }
 
-func openStore(ctx context.Context, logger *slog.Logger) (booking.Store, func(), error) {
+type stores struct {
+	booking booking.Store
+	idem    booking.IdempotencyStore
+	close   func()
+}
+
+func (s stores) reap(ctx context.Context) error {
+	holds, err := s.booking.ReleaseExpiredHolds(ctx)
+	if err != nil {
+		return err
+	}
+	keys, err := s.idem.DeleteExpired(ctx, booking.IdempotencyKeyMaxAge)
+	if err != nil {
+		return err
+	}
+	if holds > 0 || keys > 0 {
+		slog.Default().InfoContext(ctx, "reaper ran", "holds_released", holds, "idempotency_keys_deleted", keys)
+	}
+	return nil
+}
+
+func openStores(ctx context.Context, logger *slog.Logger) (stores, error) {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
 		logger.Warn("DATABASE_URL not set, using in-memory store")
 		store := memory.New()
 		store.AddEvent(booking.Event{ID: "e1", Name: "Demo Concert"}, "A1", "A2", "A3", "B1", "B2", "B3")
-		return store, func() {}, nil
+		return stores{booking: store, idem: memory.NewIdempotency(), close: func() {}}, nil
 	}
 
 	strategy, err := postgres.ParseStrategy(envOr("BOOKING_STRATEGY", string(postgres.StrategyForUpdate)))
 	if err != nil {
-		return nil, nil, err
+		return stores{}, err
 	}
 
 	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create pool: %w", err)
+		return stores{}, fmt.Errorf("create pool: %w", err)
 	}
-	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := pool.Ping(pingCtx); err != nil {
+	if err := prepareDatabase(ctx, pool); err != nil {
 		pool.Close()
-		return nil, nil, fmt.Errorf("ping postgres: %w", err)
+		return stores{}, err
 	}
 
 	logger.Info("using postgres store", "strategy", strategy)
-	return postgres.New(pool, strategy), pool.Close, nil
+	return stores{
+		booking: postgres.New(pool, strategy),
+		idem:    postgres.NewIdempotency(pool),
+		close:   pool.Close,
+	}, nil
+}
+
+func prepareDatabase(ctx context.Context, pool *pgxpool.Pool) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := pool.Ping(ctx); err != nil {
+		return fmt.Errorf("ping postgres: %w", err)
+	}
+	if err := postgres.Migrate(ctx, pool, migrations.FS); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	return nil
 }
 
 func envOr(key, fallback string) string {

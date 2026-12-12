@@ -16,8 +16,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"ticketing-api/internal/booking"
+	"ticketing-api/internal/booking/storetest"
 	"ticketing-api/internal/httpapi"
 	"ticketing-api/internal/store/postgres"
+	"ticketing-api/migrations"
 )
 
 const buyers = 100
@@ -36,7 +38,26 @@ func newPool(t *testing.T) *pgxpool.Pool {
 	if err := pool.Ping(t.Context()); err != nil {
 		t.Fatalf("ping: %v", err)
 	}
+	if err := postgres.Migrate(t.Context(), pool, migrations.FS); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
 	return pool
+}
+
+func TestHolds(t *testing.T) {
+	forEachStrategy(t, func(t *testing.T, s *postgres.Store, strategy postgres.Strategy) {
+		storetest.RunHoldTests(t, func(t *testing.T, labels ...string) (booking.Store, string, map[string]string) {
+			eventID, seats := newEvent(t, s, labels...)
+			return s, eventID, seats
+		})
+	})
+}
+
+func TestMigrateIsIdempotent(t *testing.T) {
+	pool := newPool(t)
+	if err := postgres.Migrate(t.Context(), pool, migrations.FS); err != nil {
+		t.Fatalf("second Migrate() error = %v", err)
+	}
 }
 
 func newEvent(t *testing.T, s *postgres.Store, labels ...string) (eventID string, seatIDs map[string]string) {
@@ -155,8 +176,9 @@ func TestConcurrentBookingAcrossTwoInstances(t *testing.T) {
 
 		instances := make([]*httptest.Server, 2)
 		for i := range instances {
-			store := postgres.New(newPool(t), strategy)
-			instances[i] = httptest.NewServer(httpapi.NewHandler(store, logger))
+			pool := newPool(t)
+			h := httpapi.NewHandler(postgres.New(pool, strategy), postgres.NewIdempotency(pool), logger)
+			instances[i] = httptest.NewServer(h)
 			t.Cleanup(instances[i].Close)
 		}
 
