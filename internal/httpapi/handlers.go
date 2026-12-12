@@ -10,16 +10,21 @@ import (
 )
 
 type Server struct {
-	store booking.Store
+	store   booking.Store
+	idem    booking.IdempotencyStore
+	holdTTL time.Duration
 }
 
-func NewHandler(store booking.Store, log *slog.Logger) http.Handler {
-	s := &Server{store: store}
+func NewHandler(store booking.Store, idem booking.IdempotencyStore, log *slog.Logger) http.Handler {
+	s := &Server{store: store, idem: idem, holdTTL: booking.DefaultHoldTTL}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /events/{id}/seats", s.listSeats)
 	mux.HandleFunc("POST /events/{id}/bookings", s.createBooking)
 	mux.HandleFunc("GET /bookings/{id}", s.getBooking)
+	mux.HandleFunc("POST /events/{id}/holds", s.idempotent(s.createHold))
+	mux.HandleFunc("POST /holds/{id}/confirm", s.idempotent(s.confirmHold))
+	mux.HandleFunc("DELETE /holds/{id}", s.releaseHold)
 
 	return withRequestLogging(log, mux)
 }

@@ -22,7 +22,7 @@ func newTestServer(t *testing.T, seatIDs ...string) *httptest.Server {
 	store := memory.New()
 	store.AddEvent(booking.Event{ID: "e1", Name: "Concert"}, seatIDs...)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	srv := httptest.NewServer(httpapi.NewHandler(store, logger))
+	srv := httptest.NewServer(httpapi.NewHandler(store, memory.NewIdempotency(), logger))
 	t.Cleanup(srv.Close)
 	return srv
 }
