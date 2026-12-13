@@ -1,0 +1,151 @@
+:root {
+  --paper: #f7f6f2;
+  --ink: #16150f;
+  --grey-1: #6b6a63;
+  --grey-2: #b4b2a9;
+  --rule: #dcdad2;
+  --accent: #e0461f;
+
+  --font-ui: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+
+  --text-sm: 12px;
+  --text-md: 14px;
+  --text-lg: 20px;
+
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-6: 24px;
+  --s-8: 32px;
+
+  --seat: 32px;
+  --hatch: repeating-linear-gradient(-45deg, var(--hatch-ink) 0 1px, transparent 1px 5px);
+  --hatch-ink: var(--ink);
+
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #121210;
+    --ink: #e9e8e1;
+    --grey-1: #9b9a91;
+    --grey-2: #55544d;
+    --rule: #2a2925;
+    --accent: #ff5b36;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: var(--text-md);
+  line-height: 1.4;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.muted {
+  color: var(--grey-1);
+}
+
+.small {
+  font-size: var(--text-sm);
+}
+
+.tone-ok {
+  color: var(--ink);
+}
+
+.tone-muted {
+  color: var(--grey-1);
+}
+
+.tone-alert {
+  color: var(--accent);
+}
+
+button {
+  font: inherit;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--ink);
+  background: transparent;
+  border: 1px solid var(--ink);
+  border-radius: 0;
+  padding: 2px var(--s-2);
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+button:disabled {
+  color: var(--grey-2);
+  border-color: var(--grey-2);
+  cursor: default;
+}
+
+button.link {
+  border: 0;
+  padding: 0;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+button.link:hover:not(:disabled) {
+  background: transparent;
+  color: var(--accent);
+}
+
+input,
+select {
+  font: inherit;
+  font-size: var(--text-sm);
+  color: var(--ink);
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--grey-2);
+  border-radius: 0;
+  padding: 2px 0;
+}
+
+input:focus,
+select:focus {
+  outline: none;
+  border-bottom-color: var(--ink);
+}
+
+:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
+}
+
+h2 {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  text-transform: lowercase;
+  letter-spacing: 0.04em;
+  color: var(--grey-1);
+  margin: 0 0 var(--s-2);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
+}
